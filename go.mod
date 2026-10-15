@@ -5,6 +5,7 @@ go 1.27
 require (
 	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
 	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d
+	golang.org/x/crypto v0.61.0
 	golang.org/x/mobile v0.0.0-20261117202452-47699113848a
 )
 
@@ -43,7 +44,6 @@ require (
 	github.com/yuin/gopher-lua v1.1.2 // indirect
 	go.uber.org/mock v0.6.0 // indirect
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
-	golang.org/x/crypto v0.61.0 // indirect
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261123192653-4dc4fb521066 // indirect
 	golang.org/x/exp v0.0.0-20261128033645-f63ec7c7eed0 // indirect
 	golang.org/x/net v0.65.0 // indirect
