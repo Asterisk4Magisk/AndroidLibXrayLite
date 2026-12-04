@@ -32,6 +32,209 @@ def replace_once(source, old, new):
     return source.replace(old, new)
 
 
+def prepare_core_sources(repo, core, env):
+    files = []
+    for name, old, new in (
+        ('common/buf/buffer.go', '\t"io"', '\t"io"\n\t"sync"'),
+        ('common/buf/buffer.go', '\tbytespools\n)', '\tbytespools\n\tbridgePackets\n)'),
+        ('common/buf/buffer.go', '// Release recycles the buffer into an internal buffer pool.',
+         '''// The stock 8 KiB pool would round Size plus the bridge header to 32 KiB.
+const bridgePacketHeadroom = 96
+
+type bridgePacketSlot [Size + bridgePacketHeadroom + 1]byte
+
+var bridgePacketPool = sync.Pool{New: func() any { return new(bridgePacketSlot) }}
+
+// ReadBridgeUDPPacket reads directly into a pooled packet with headroom.
+// One extra byte lets the caller detect a datagram beyond limit.
+func ReadBridgeUDPPacket(headroom, limit int32, read func([]byte) (int, net.Addr, error)) (*Buffer, int, net.Addr, error) {
+	var b *Buffer
+	size := headroom + limit + 1
+	if size <= Size+bridgePacketHeadroom+1 {
+		slot := bridgePacketPool.Get().(*bridgePacketSlot)
+		b = &Buffer{v: slot[:], ownership: bridgePackets}
+	} else {
+		b = NewWithSize(size)
+	}
+	n, from, err := read(b.v[headroom:size])
+	b.start, b.end = headroom, headroom+int32(n)
+	return b, n, from, err
+}
+
+// Release recycles the buffer into an internal buffer pool.'''),
+        ('common/buf/buffer.go', '\tcase bytespools:\n\t\tbytespool.Free(p)',
+         '\tcase bytespools:\n\t\tbytespool.Free(p)\n\tcase bridgePackets:\n\t\tbridgePacketPool.Put((*bridgePacketSlot)(p))'),
+        ('common/buf/buffer.go', '// Advance cuts the buffer at the given position.',
+         '''// Prepend extends the buffer into available headroom and returns its contents.
+func (b *Buffer) Prepend(n int32) []byte {
+	if n > b.start {
+		return nil
+	}
+	b.start -= n
+	return b.Bytes()
+}
+
+// Advance cuts the buffer at the given position.'''),
+        ('proxy/socks/server.go', 'return NewServer(ctx, config.(*ServerConfig))',
+         'return newFlowServer(ctx, config.(*ServerConfig))'),
+        ('app/proxyman/inbound/worker.go',
+         '\th, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, udp.HubCapacity(256))',
+         '''\toptions := []udp.HubOption{udp.HubCapacity(256)}
+	if bridge, ok := w.proxy.(interface{ BridgeUDPHeaderSize() int }); ok {
+		options = append(options, udp.HubBridgeUDPHeader(bridge.BridgeUDPHeaderSize()))
+	}
+	h, err := udp.ListenUDP(ctx, w.address, w.port, w.stream, options...)'''),
+        ('transport/internet/udp/hub.go', 'type Hub struct {',
+         '''// HubBridgeUDPHeader reserves wire space for the private bridge header.
+func HubBridgeUDPHeader(headerSize int) HubOption {
+	return func(h *Hub) { h.bridgeWireLimit = buf.Size + headerSize }
+}
+
+type Hub struct {
+	bridgeWireLimit int'''),
+        ('transport/internet/udp/hub.go',
+         '''		buffer := buf.New()
+		var noob int
+		var udpAddr *net.UDPAddr
+		rawBytes := buffer.Extend(buf.Size)
+
+		var n int
+		var err error
+		if h.udpConn != nil {
+			n, noob, _, udpAddr, err = ReadUDPMsg(h.udpConn, rawBytes, oobBytes)
+		} else {
+			var addr net.Addr
+			n, addr, err = h.conn.ReadFrom(rawBytes)
+			if err == nil {
+				udpAddr = addr.(*net.UDPAddr)
+			}
+		}''',
+         '''		var buffer *buf.Buffer
+		var noob int
+		var udpAddr *net.UDPAddr
+		var n int
+		var err error
+		if h.bridgeWireLimit > 0 {
+			read := h.conn.ReadFrom
+			if h.udpConn != nil {
+				read = func(p []byte) (int, net.Addr, error) {
+					size, controlLen, _, addr, readErr := ReadUDPMsg(h.udpConn, p, oobBytes)
+					noob = controlLen
+					return size, addr, readErr
+				}
+			}
+			var addr net.Addr
+			buffer, n, addr, err = buf.ReadBridgeUDPPacket(0, int32(h.bridgeWireLimit), read)
+			if internet.IsOversizedBridgeUDP(n, h.bridgeWireLimit, err) {
+				buffer.Release()
+				continue
+			}
+			if err == nil {
+				udpAddr = addr.(*net.UDPAddr)
+			}
+		} else {
+			buffer = buf.New()
+			rawBytes := buffer.Extend(buf.Size)
+			if h.udpConn != nil {
+				n, noob, _, udpAddr, err = ReadUDPMsg(h.udpConn, rawBytes, oobBytes)
+			} else {
+				var addr net.Addr
+				n, addr, err = h.conn.ReadFrom(rawBytes)
+				if err == nil {
+					udpAddr = addr.(*net.UDPAddr)
+				}
+			}
+		}'''),
+        ('common/session/session.go', 'type Inbound struct {',
+         'type Inbound struct {\n'
+         '\t// ProcessLookup retains attribution captured by the private bridge.\n'
+         '\tProcessLookup func() (int, string, string, error)\n'),
+        ('app/router/condition.go',
+         'net.FindProcess(network, srcIP, uint16(srcPort), dstIP, uint16(dstPort))',
+         'findFlowProcess(ctx, net.FindProcess, network, srcIP, uint16(srcPort), dstIP, uint16(dstPort))'),
+        ('app/router/condition.go', 'type ProcessNameMatcher struct {',
+         'type ProcessNameMatcher struct {\n\tPackageAppIDs []uint32\n'),
+        ('app/router/condition.go', 'return &ProcessNameMatcher{',
+         'return &ProcessNameMatcher{\n\t\tPackageAppIDs: flowPackageAppIDs(names),'),
+        ('app/router/condition.go', 'slices.Contains(m.ProcessNames, name)',
+         'matchFlowProcessName(m.ProcessNames, m.PackageAppIDs, pid, name)'),
+        ('app/router/lua.go',
+         'return finder(network, sources[0].String(), uint16(ctx.GetSourcePort()), targetIP, targetPort)',
+         'return findFlowProcess(ctx, finder, network, sources[0].String(), uint16(ctx.GetSourcePort()), targetIP, targetPort)'),
+        ('proxy/freedom/freedom.go',
+         '\t\trawConn, err := dialer.Dial(ctx, destination)',
+         '\t\tdialCtx := ctx\n'
+         '\t\tif destination.Network == net.Network_UDP && !h.usesDialerProxy && len(outbounds) == 1 &&\n'
+         '\t\t\tdestination.Address.Family().IsIP() && destination.Address == origTargetAddr &&\n'
+         '\t\t\th.config.DestinationOverride == nil && h.config.ProxyProtocol == 0 {\n'
+         '\t\t\tdialCtx = internet.WithBridgeUDPOutbound(ctx, h, destination)\n'
+         '\t\t}\n'
+         '\t\trawConn, err := dialer.Dial(dialCtx, destination)'),
+        ('proxy/freedom/freedom.go',
+         '''	b := buf.New()
+	b.Resize(0, buf.Size)
+	for {
+		n, d, err := r.PacketConnWrapper.ReadFrom(b.Bytes())''',
+         '''	var b *buf.Buffer
+	var n int
+	var d net.Addr
+	var err error
+	for {
+		b, n, d, err = internet.ReadBridgeUDP(r.PacketConnWrapper.PacketConn, b)'''),
+        ('transport/internet/system_dialer.go',
+         '\t\tif sockopt != nil || len(Controllers) > 0 {',
+         '''\t\tControllersLock.Lock()
+        controllers := Controllers
+        ControllersLock.Unlock()
+        if sockopt != nil || len(controllers) > 0 {'''),
+        ('transport/internet/system_dialer.go',
+         'for _, ctl := range Controllers {\n\t\t\t\t\tif err := ctl(network, destAddr.String()',
+         'for _, ctl := range controllers {\n\t\t\t\t\tif err := ctl(network, destAddr.String()'),
+        ('transport/internet/system_dialer.go',
+         '\t\tpacketConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())',
+         '\t\tlisten := func() (net.PacketConn, error) {\n'
+         '\t\tpacketConn, err := lc.ListenPacket(ctx, srcAddr.Network(), srcAddr.String())'),
+        ('transport/internet/system_dialer.go',
+         '''		if err != nil {
+			return nil, err
+		}
+		return &net.PacketConnWrapper{''',
+         '''		return packetConn, err
+		}
+		var packetConn net.PacketConn
+		if len(controllers) > 0 {
+			// A controller may apply peer-specific policy before each bind.
+			packetConn, err = listen()
+		} else {
+			packetConn, err = listenBridgeUDP(ctx, dest, destAddr, srcAddr, sockopt, listen)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &net.PacketConnWrapper{'''),
+        ('transport/internet/memory_settings.go',
+         '\t\tdialUDP := func(ctx context.Context, dest net.Destination) (net.PacketConn, net.Addr, error) {',
+         '''\t\tdialUDP := func(ctx context.Context, dest net.Destination) (net.PacketConn, net.Addr, error) {
+			// UDP masks can own read deadlines and exchange packets with other endpoints.
+			if len(udpMasks) != 0 {
+				ctx = withoutBridgeUDP(ctx)
+			}'''),
+    ):
+        target = core / name
+        target.write_text(replace_once(target.read_text(), old, new), encoding='utf-8')
+        files.append(target)
+    for target, source in (
+        ('proxy/socks/asterisk_flow.go', 'xray.go.txt'),
+        ('transport/internet/asterisk_bridge_udp.go', 'xray_udp.go.txt'),
+        ('app/router/asterisk_flow.go', 'router.go.txt'),
+        ('app/router/asterisk_flow_test.go', 'router_test.go.txt'),
+    ):
+        target = core / target
+        shutil.copyfile(repo / 'native/flowmeta' / source, target)
+        files.append(target)
+    run(['gofmt', '-w', *dict.fromkeys(files)], core, env)
+
+
 def build_system_dns_helper(repo, work, env):
     sdk = pathlib.Path(env['ANDROID_HOME']).resolve()
     android_jar = sdk / 'platforms/android-37.0/android.jar'
@@ -105,18 +308,35 @@ def build(args, work):
     temp.mkdir(exist_ok=True)
     env.update(GOBIN=str(tools), TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp))
     env['PATH'] = str(tools) + os.pathsep + env['PATH']
+    # go list can return an empty module directory until its source is downloaded.
+    run(['go', 'mod', 'download', 'github.com/xtls/xray-core'], repo, env)
+    upstream = pathlib.Path(run(['go', 'list', '-m', '-f', '{{.Dir}}', 'github.com/xtls/xray-core'], repo, env))
+    core, source = work / 'core', work / 'source'
+    shutil.copytree(upstream, core, dirs_exist_ok=True)
+    # copytree preserves the module cache's read-only file and directory modes.
+    core.chmod(core.stat().st_mode | 0o200)
+    for original in core.rglob('*'):
+        original.chmod(original.stat().st_mode | 0o200)
+    prepare_core_sources(repo, core, env)
+
+    def ignore_source(directory, names):
+        ignored = set(shutil.ignore_patterns('.git', '.idea', '__pycache__', '*.aar', '*.jar')(directory, names))
+        ignored.update(name for name in names if (pathlib.Path(directory) / name).resolve() == work.resolve())
+        return ignored
+
+    shutil.copytree(repo, source, ignore=ignore_source, dirs_exist_ok=True)
+    run(['go', 'mod', 'edit', '-replace=github.com/xtls/xray-core=' + str(core)], source, env)
     mobile = run(['go', 'list', '-m', '-f', '{{.Version}}', 'golang.org/x/mobile'], repo, env)
     for tool in ('gomobile', 'gobind'):
         run(['go', 'install', f'golang.org/x/mobile/cmd/{tool}@{mobile}'], repo, env)
     baseline = work / 'baseline.aar'
     output = run([tools / ('gomobile' + suffix), 'bind', '-work', '-x', '-target',
                   ','.join('android/' + arch for arch in args.arch), '-androidapi', str(args.api),
-                  '-trimpath', '-ldflags=' + LDFLAGS, '-o', baseline, '.'], repo, env, work / 'gomobile.log')
+                  '-trimpath', '-ldflags=' + LDFLAGS, '-o', baseline, '.'], source, env, work / 'gomobile.log')
     matches = re.findall(r'^WORK=(.+)$', output, re.MULTILINE)
     if not matches:
         raise ValueError('gomobile did not report its work directory')
     generated = pathlib.Path(matches[-1].strip())
-    core = pathlib.Path(run(['go', 'list', '-m', '-f', '{{.Dir}}', 'github.com/xtls/xray-core'], repo, env))
     helper_dex = build_system_dns_helper(repo, work, env)
     artifacts = {}
     for arch in args.arch:

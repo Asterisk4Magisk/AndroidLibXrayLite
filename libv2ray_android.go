@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/2dust/AndroidLibXrayLite/native/flowmeta"
 	corenet "github.com/xtls/xray-core/common/net"
 )
 
 // ProcessFinder is an interface for Android process finding functionality.
-// Apps using AndroidLibXrayLite should implement FindProcessByConnection()
+// Apps using AndroidLibXrayLite should implement its connection and package lookups
 // and pass the implementation to RegisterProcessFinder() before starting the core.
 type ProcessFinder interface {
 	// FindProcessByConnection finds the UID of the process that owns the given connection.
@@ -21,6 +22,9 @@ type ProcessFinder interface {
 	// destPort: Destination port
 	// Returns the UID of the owning process, or -1 if not found.
 	FindProcessByConnection(network, srcIP string, srcPort int, destIP string, destPort int) int
+
+	// FindUIDByPackageName returns the package UID, or -1 if not installed.
+	FindUIDByPackageName(packageName string) int
 }
 
 type processFinderRegistration struct {
@@ -42,6 +46,14 @@ func (x *CoreController) RegisterProcessFinder(finder ProcessFinder) {
 }
 
 func init() {
+	flowmeta.RegisterPackageUIDResolver(func(packageName string) int {
+		registration := androidProcessFinder.Load()
+		if registration == nil {
+			return -1
+		}
+		return registration.finder.FindUIDByPackageName(packageName)
+	})
+
 	// Xray reads its callback without synchronization. Publish it before use.
 	corenet.RegisterAndroidProcessFinder(func(network, srcIP string, srcPort uint16, destIP string, destPort uint16) (uid int, name string, path string, err error) {
 		registration := androidProcessFinder.Load()
@@ -61,6 +73,12 @@ func init() {
 			}
 		}()
 		uid = registration.finder.FindProcessByConnection(network, srcIP, int(srcPort), destIP, int(destPort))
+		if uid < 0 {
+			uid, err = flowmeta.FindUID(network, srcIP, srcPort, destIP, destPort)
+			if err != nil {
+				return 0, "", "", err
+			}
+		}
 		return uid, fmt.Sprintf("%d", uid), "", nil
 	})
 }

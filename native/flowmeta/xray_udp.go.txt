@@ -1,0 +1,378 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package internet
+
+import (
+	"context"
+	"errors"
+	stdnet "net"
+	"net/netip"
+	"os"
+	"runtime"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+)
+
+type bridgeUDPContextKey struct{}
+
+type bridgeUDPContext struct {
+	pool   *BridgeUDPPool
+	key    bridgeUDPKey
+	target net.Destination
+}
+
+type bridgeUDPKey struct {
+	client   netip.AddrPort
+	uid      uint32
+	outbound any
+	bind     string
+	ipv6     bool
+	options  *SocketConfig
+}
+
+// BridgeUDPPool belongs to one authenticated local bridge socket.
+type BridgeUDPPool struct {
+	mu        sync.Mutex
+	sockets   map[bridgeUDPKey]*bridgeUDPSocket
+	dedicated map[*bridgeUDPDedicated]struct{}
+	closed    bool
+	headroom  int32
+}
+
+func NewBridgeUDPPool(headroom int32) *BridgeUDPPool {
+	return &BridgeUDPPool{headroom: headroom}
+}
+
+func ContextWithBridgeUDP(ctx context.Context, pool *BridgeUDPPool, client netip.AddrPort, uid uint32) context.Context {
+	return context.WithValue(ctx, bridgeUDPContextKey{}, bridgeUDPContext{
+		pool: pool,
+		key:  bridgeUDPKey{client: client, uid: uid},
+	})
+}
+
+func WithBridgeUDPOutbound(ctx context.Context, outbound any, target net.Destination) context.Context {
+	state, ok := ctx.Value(bridgeUDPContextKey{}).(bridgeUDPContext)
+	if !ok {
+		return ctx
+	}
+	state.key.outbound = outbound
+	state.target = target
+	return context.WithValue(ctx, bridgeUDPContextKey{}, state)
+}
+
+func withoutBridgeUDP(ctx context.Context) context.Context {
+	if ctx.Value(bridgeUDPContextKey{}) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, bridgeUDPContextKey{}, nil)
+}
+
+func listenBridgeUDP(ctx context.Context, dest net.Destination, peer *net.UDPAddr, source net.Addr, options *SocketConfig, listen func() (net.PacketConn, error)) (net.PacketConn, error) {
+	state, ok := ctx.Value(bridgeUDPContextKey{}).(bridgeUDPContext)
+	if !ok || state.target != dest {
+		return listen()
+	}
+	key := state.key
+	key.bind = source.String()
+	key.ipv6 = peer.IP.To4() == nil
+	key.options = options
+	return state.pool.acquire(key, peer.AddrPort(), listen)
+}
+
+func (p *BridgeUDPPool) acquire(key bridgeUDPKey, peer netip.AddrPort, listen func() (net.PacketConn, error)) (net.PacketConn, error) {
+	peer = normalizeBridgePeer(peer)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, stdnet.ErrClosed
+	}
+	if s := p.sockets[key]; s != nil && s.leases[peer] == nil {
+		lease := s.addLeaseLocked(peer)
+		p.mu.Unlock()
+		return lease, nil
+	}
+	p.mu.Unlock()
+
+	conn, err := listen()
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		conn.Close()
+		return nil, stdnet.ErrClosed
+	}
+	s := p.sockets[key]
+	if s == nil {
+		s = &bridgeUDPSocket{
+			conn: conn, pool: p, key: key,
+			leases:    make(map[netip.AddrPort]*bridgeUDPLease),
+			writeGate: make(chan struct{}, 1),
+		}
+		if p.sockets == nil {
+			p.sockets = make(map[bridgeUDPKey]*bridgeUDPSocket)
+		}
+		p.sockets[key] = s
+		go s.read()
+	} else if s.leases[peer] != nil {
+		// An independent socket keeps overlapping flows to one peer distinguishable.
+		c := &bridgeUDPDedicated{PacketConn: conn, pool: p}
+		if p.dedicated == nil {
+			p.dedicated = make(map[*bridgeUDPDedicated]struct{})
+		}
+		p.dedicated[c] = struct{}{}
+		p.mu.Unlock()
+		return c, nil
+	} else {
+		// Another bind published the shared socket while this one was opening.
+		lease := s.addLeaseLocked(peer)
+		p.mu.Unlock()
+		conn.Close()
+		return lease, nil
+	}
+	lease := s.addLeaseLocked(peer)
+	p.mu.Unlock()
+	return lease, nil
+}
+
+func (s *bridgeUDPSocket) addLeaseLocked(peer netip.AddrPort) *bridgeUDPLease {
+	lease := &bridgeUDPLease{socket: s, peer: peer, packets: make(chan bridgeUDPPacket, 64), done: make(chan struct{})}
+	s.leases[peer] = lease
+	if s.fallback == nil {
+		s.fallback = lease
+	}
+	return lease
+}
+
+type bridgeUDPDedicated struct {
+	net.PacketConn
+	pool *BridgeUDPPool
+}
+
+func (c *bridgeUDPDedicated) Close() error {
+	c.pool.mu.Lock()
+	defer c.pool.mu.Unlock()
+	if _, live := c.pool.dedicated[c]; !live {
+		return nil
+	}
+	delete(c.pool.dedicated, c)
+	return c.PacketConn.Close()
+}
+
+func (p *BridgeUDPPool) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	for _, socket := range p.sockets {
+		socket.closeLocked()
+	}
+	for c := range p.dedicated {
+		delete(p.dedicated, c)
+		c.PacketConn.Close()
+	}
+}
+
+type bridgeUDPSocket struct {
+	conn     net.PacketConn
+	pool     *BridgeUDPPool
+	key      bridgeUDPKey
+	leases   map[netip.AddrPort]*bridgeUDPLease
+	fallback *bridgeUDPLease
+
+	// Only the active writer can observe a close-induced socket deadline.
+	writeGate chan struct{}
+	writeMu   sync.Mutex
+	writing   *bridgeUDPLease
+}
+
+type bridgeUDPPacket struct {
+	data *buf.Buffer
+	from net.Addr
+}
+
+func normalizeBridgePeer(peer netip.AddrPort) netip.AddrPort {
+	return netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+}
+
+// IsOversizedBridgeUDP also recognizes datagram truncation reported as a socket error.
+func IsOversizedBridgeUDP(n, limit int, err error) bool {
+	const wsaMessageTooLarge = syscall.Errno(10040)
+	return n > limit || errors.Is(err, syscall.EMSGSIZE) || (runtime.GOOS == "windows" && errors.Is(err, wsaMessageTooLarge))
+}
+
+func (s *bridgeUDPSocket) read() {
+	for {
+		packet, n, from, err := buf.ReadBridgeUDPPacket(s.pool.headroom, buf.Size, s.conn.ReadFrom)
+		if IsOversizedBridgeUDP(n, buf.Size, err) {
+			packet.Release()
+			continue
+		}
+		if err != nil {
+			packet.Release()
+			s.pool.mu.Lock()
+			if s.pool.sockets[s.key] == s {
+				s.closeLocked()
+			}
+			s.pool.mu.Unlock()
+			return
+		}
+		peer := normalizeBridgePeer(from.(*stdnet.UDPAddr).AddrPort())
+		if n == 0 || peer.Addr().Is6() != s.key.ipv6 {
+			packet.Release()
+			continue
+		}
+		s.pool.mu.Lock()
+		queued := s.enqueueLocked(peer, bridgeUDPPacket{packet, from})
+		s.pool.mu.Unlock()
+		if !queued {
+			packet.Release()
+		}
+	}
+}
+
+func (s *bridgeUDPSocket) enqueueLocked(peer netip.AddrPort, packet bridgeUDPPacket) bool {
+	if lease := s.leases[peer]; lease != nil {
+		return lease.enqueue(packet)
+	}
+	if s.fallback != nil && s.fallback.enqueue(packet) {
+		return true
+	}
+	// The socket key and address family restrict these leases to compatible flows.
+	for _, lease := range s.leases {
+		if lease != s.fallback && lease.enqueue(packet) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *bridgeUDPSocket) closeLocked() {
+	delete(s.pool.sockets, s.key)
+	for _, lease := range s.leases {
+		lease.closeLocked()
+	}
+	s.fallback = nil
+	_ = s.conn.Close()
+}
+
+type bridgeUDPLease struct {
+	socket  *bridgeUDPSocket
+	peer    netip.AddrPort
+	packets chan bridgeUDPPacket
+	done    chan struct{}
+}
+
+func (l *bridgeUDPLease) enqueue(packet bridgeUDPPacket) bool {
+	select {
+	case l.packets <- packet:
+		return true
+	default:
+		return false
+	}
+}
+
+func (l *bridgeUDPLease) closeLocked() {
+	s := l.socket
+	s.writeMu.Lock()
+	close(l.done)
+	if s.writing == l {
+		_ = s.conn.SetWriteDeadline(time.Now())
+	}
+	s.writeMu.Unlock()
+	delete(l.socket.leases, l.peer)
+	close(l.packets)
+	for packet := range l.packets {
+		packet.data.Release()
+	}
+}
+
+func (l *bridgeUDPLease) Close() error {
+	s := l.socket
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	if s.leases[l.peer] != l {
+		return nil
+	}
+	l.closeLocked()
+	if len(s.leases) == 0 {
+		s.closeLocked()
+	} else if s.fallback == l {
+		for _, lease := range s.leases {
+			s.fallback = lease
+			break
+		}
+	}
+	return nil
+}
+
+func (l *bridgeUDPLease) ReadFrom(p []byte) (int, net.Addr, error) {
+	packet, ok := <-l.packets
+	if !ok {
+		return 0, nil, stdnet.ErrClosed
+	}
+	defer packet.data.Release()
+	return copy(p, packet.data.Bytes()), packet.from, nil
+}
+
+func (l *bridgeUDPLease) WriteTo(p []byte, peer net.Addr) (int, error) {
+	s := l.socket
+	select {
+	case s.writeGate <- struct{}{}:
+	case <-l.done:
+		return 0, stdnet.ErrClosed
+	}
+	defer func() { <-s.writeGate }()
+	s.writeMu.Lock()
+	select {
+	case <-l.done:
+		s.writeMu.Unlock()
+		return 0, stdnet.ErrClosed
+	default:
+		s.writing = l
+	}
+	s.writeMu.Unlock()
+
+	n, err := s.conn.WriteTo(p, peer)
+	s.writeMu.Lock()
+	s.writing = nil
+	select {
+	case <-l.done:
+		_ = s.conn.SetWriteDeadline(time.Time{})
+		if err != nil {
+			err = stdnet.ErrClosed
+		}
+	default:
+	}
+	s.writeMu.Unlock()
+	return n, err
+}
+
+func (l *bridgeUDPLease) LocalAddr() net.Addr              { return l.socket.conn.LocalAddr() }
+func (l *bridgeUDPLease) SetDeadline(time.Time) error      { return os.ErrInvalid }
+func (l *bridgeUDPLease) SetReadDeadline(time.Time) error  { return os.ErrInvalid }
+func (l *bridgeUDPLease) SetWriteDeadline(time.Time) error { return os.ErrInvalid }
+
+// ReadBridgeUDP takes back the previously rejected buffer, if any. A raw socket
+// can fill it again, while a lease transfers a different buffer from its queue.
+func ReadBridgeUDP(conn net.PacketConn, reuse *buf.Buffer) (*buf.Buffer, int, net.Addr, error) {
+	if lease, ok := conn.(*bridgeUDPLease); ok {
+		reuse.Release()
+		packet, open := <-lease.packets
+		if !open {
+			return nil, 0, nil, stdnet.ErrClosed
+		}
+		return packet.data, int(packet.data.Len()), packet.from, nil
+	}
+	if reuse == nil {
+		reuse = buf.New()
+		reuse.Resize(0, buf.Size)
+	}
+	n, from, err := conn.ReadFrom(reuse.Bytes())
+	return reuse, n, from, err
+}
