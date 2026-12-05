@@ -1,0 +1,22 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package udp
+
+import (
+	"errors"
+	"runtime"
+	"syscall"
+
+	"github.com/xtls/xray-core/common/buf"
+)
+
+// HubBridgeUDPHeader allows a full payload plus its authenticated header.
+func HubBridgeUDPHeader(size int) HubOption {
+	return func(h *Hub) { h.bridgeWireLimit = buf.Size + size }
+}
+
+func oversizedBridgePacket(n, limit int, err error) bool {
+	const wsaMsgSize = syscall.Errno(10040)
+	return n > limit || errors.Is(err, syscall.EMSGSIZE) || (runtime.GOOS == "windows" && errors.Is(err, wsaMsgSize))
+}
