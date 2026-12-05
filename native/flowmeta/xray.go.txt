@@ -1,0 +1,149 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package socks
+
+import (
+	"context"
+	"maps"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/2dust/AndroidLibXrayLite/native/flowmeta"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
+)
+
+type flowServer struct {
+	token string
+}
+
+func newFlowServer(ctx context.Context, config *ServerConfig) (any, error) {
+	token, enabled := config.Accounts["__asterisk_flow_v1"]
+	if !enabled {
+		return NewServer(ctx, config)
+	}
+	if len(token) != 32 {
+		return nil, errors.New("invalid bridge credential")
+	}
+	return &flowServer{token: token}, nil
+}
+
+func (s *flowServer) Network() []net.Network {
+	return []net.Network{net.Network_TCP, net.Network_UDP}
+}
+
+func (s *flowServer) BridgeUDPHeaderSize() int { return flowmeta.MaxHeader }
+
+func flowContext(ctx context.Context, h flowmeta.Header) (context.Context, net.Destination) {
+	inbound := &session.Inbound{}
+	if previous := session.InboundFromContext(ctx); previous != nil {
+		*inbound = *previous
+		if h.UDP {
+			// XUDP may resume the same client on another transport connection.
+			// Use the listener and relay before replacing them with the original tuple.
+			inbound.UDPAssociationKey = "asterisk-bridge\x00" + previous.Tag + "\x00" +
+				previous.Local.String() + "\x00" + previous.Source.String() + "\x00" +
+				h.Source.String() + "\x00" + strconv.FormatUint(uint64(h.UID), 10)
+		}
+	}
+	inbound.Name = "asterisk-bridge"
+	network := net.Network_TCP
+	if h.UDP {
+		network = net.Network_UDP
+	}
+	inbound.Source = net.Destination{
+		Network: network,
+		Address: net.IPAddress(h.Source.Addr().AsSlice()),
+		Port:    net.Port(h.Source.Port()),
+	}
+	target := net.Destination{
+		Network: network,
+		Address: net.IPAddress(h.Destination.Addr().AsSlice()),
+		Port:    net.Port(h.Destination.Port()),
+	}
+	inbound.Local = target
+	inbound.ProcessLookup = flowmeta.ProcessLookup(h, net.FindProcess)
+	inbound.CanSpliceCopy = 3
+	return session.ContextWithInbound(ctx, inbound), target
+}
+
+func (s *flowServer) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	if network == net.Network_TCP {
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		h, err := flowmeta.Read(conn, s.token)
+		if err != nil {
+			return err
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+		flowCtx, target := flowContext(ctx, h)
+		return dispatcher.DispatchLink(flowCtx, target, &transport.Link{
+			Reader: buf.NewReader(conn),
+			Writer: buf.NewWriter(conn),
+		})
+	}
+	hub := flowmeta.NewUDP(conn.Write, s.token, func(flow *flowmeta.UDPConn) {
+		s.dispatchUDP(ctx, flow, dispatcher)
+	})
+	defer hub.Close()
+	reader := buf.NewPacketReader(conn)
+	for {
+		packets, err := reader.ReadMultiBuffer()
+		for _, packet := range packets {
+			_ = hub.Feed(packet)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (s *flowServer) dispatchUDP(ctx context.Context, flow *flowmeta.UDPConn, dispatcher routing.Dispatcher) {
+	flowCtx, target := flowContext(ctx, flow.Header)
+	// Xray mutates outbound and sniffing state during each Dispatch.
+	flowCtx = session.ContextWithOutbounds(flowCtx, []*session.Outbound{{}})
+	if previous := session.ContentFromContext(ctx); previous != nil {
+		content := *previous
+		content.Attributes = maps.Clone(previous.Attributes)
+		flowCtx = session.ContextWithContent(flowCtx, &content)
+	}
+	link := &flowPacketLink{flow}
+	_ = dispatcher.DispatchLink(flowCtx, target, &transport.Link{Reader: link, Writer: link})
+}
+
+type flowPacketLink struct {
+	*flowmeta.UDPConn
+}
+
+func (l *flowPacketLink) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	packet, err := l.ReadPacket()
+	if err != nil {
+		return nil, err
+	}
+	return buf.MultiBuffer{packet}, nil
+}
+
+func (l *flowPacketLink) WriteMultiBuffer(packets buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(packets)
+	for _, packet := range packets {
+		remote := l.Header.Destination
+		if p := packet.UDP; p != nil {
+			if p.Address == nil || !p.Address.Family().IsIP() {
+				continue
+			}
+			ip, _ := netip.AddrFromSlice(p.Address.IP())
+			remote = netip.AddrPortFrom(ip.Unmap(), uint16(p.Port))
+		}
+		// A source the flow header cannot encode affects only this datagram.
+		if _, err := l.WriteFrom(packet.Bytes(), remote); err != nil && err != flowmeta.ErrHeader {
+			return err
+		}
+	}
+	return nil
+}
