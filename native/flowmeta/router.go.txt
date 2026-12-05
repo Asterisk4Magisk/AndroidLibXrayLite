@@ -1,0 +1,48 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package router
+
+import (
+	"slices"
+
+	"github.com/2dust/AndroidLibXrayLite/native/flowmeta"
+)
+
+func flowPackageAppIDs(names []string) []uint32 {
+	return flowmeta.PackageAppIDs(names)
+}
+
+func matchFlowProcessName(names []string, packageAppIDs []uint32, uid int, name string) bool {
+	if slices.Contains(names, name) {
+		return true
+	}
+	// Package rules apply to the same application across Android user profiles.
+	// Explicit numeric UID rules retain their full-UID comparison above.
+	return uid >= 0 && slices.Contains(packageAppIDs, uint32(uid)%100000)
+}
+
+func findFlowProcess(ctx *Context, finder processFinder, network, source string, sourcePort uint16, destination string, destinationPort uint16) (int, string, string, error) {
+	in := ctx.inbound
+	if in == nil {
+		return finder(network, source, sourcePort, destination, destinationPort)
+	}
+	if in.ProcessLookup != nil {
+		return in.ProcessLookup()
+	}
+	local := in.Local
+	if network == "tcp" && (in.Name == "http" || in.Name == "socks") && local.IsValid() && local.Address.Family().IsIP() {
+		// The app owns its connection to the proxy listener, not the website.
+		destination, destinationPort = local.Address.IP().String(), uint16(local.Port)
+	} else if in.Name != "dokodemo-door" && in.Name != "tun" {
+		return finder(network, source, sourcePort, destination, destinationPort)
+	}
+	// Both the process matcher and Lua pass OriginalTarget for transparent flows.
+	// UDP dispatches may share the inbound. Cache only on this routing context.
+	inbound := *in
+	inbound.ProcessLookup = flowmeta.MemoizeProcessLookup(func() (int, string, string, error) {
+		return finder(network, source, sourcePort, destination, destinationPort)
+	})
+	ctx.inbound = &inbound
+	return inbound.ProcessLookup()
+}
