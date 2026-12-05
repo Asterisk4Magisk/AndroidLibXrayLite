@@ -1,0 +1,25 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package inbound
+
+import (
+	"errors"
+	"runtime"
+	"syscall"
+
+	"github.com/xtls/xray-core/common/buf"
+)
+
+// Allow a full payload plus its authenticated header only on bridge listeners.
+func (l *udpListener) bridgeWireLimit() int {
+	if bridge, ok := l.worker.handler.Proxy.(interface{ BridgeUDPHeaderSize() int }); ok {
+		return buf.Size + bridge.BridgeUDPHeaderSize()
+	}
+	return 0
+}
+
+func oversizedBridgePacket(n, limit int, err error) bool {
+	const wsaMsgSize = syscall.Errno(10040)
+	return n > limit || errors.Is(err, syscall.EMSGSIZE) || (runtime.GOOS == "windows" && errors.Is(err, wsaMsgSize))
+}
