@@ -1,0 +1,85 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: LGPL-3.0
+
+package burst
+
+import (
+	"context"
+	"time"
+
+	"github.com/xtls/xray-core/common/powerhint"
+)
+
+// Preserve each route's statistics through sleep and the first staggered
+// round. PutResult replaces its snapshot immediately on a real measurement.
+func (r *HealthPingRTTS) getStatistics() *HealthPingStats {
+	if r.snapshot != nil {
+		return r.snapshot
+	}
+	return r.currentStatistics()
+}
+
+func (h *HealthPing) retainResults(retain bool) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if retain {
+		if cancel := h.cancelPending.Swap(nil); cancel != nil {
+			(*cancel)()
+		}
+	}
+	h.retaining = retain
+	for _, r := range h.Results {
+		if retain {
+			r.snapshot = r.getStatistics()
+		} else {
+			r.snapshot = nil
+		}
+	}
+}
+
+// A selector may return after an entire sleep/resume cycle. Validate its
+// original window under the same lock used to cancel and prune results.
+func sameWindow(changed <-chan struct{}) bool {
+	_, current := powerhint.State()
+	return current == changed
+}
+
+func (h *HealthPing) registerRound(changed <-chan struct{}, cancel *context.CancelFunc) (*context.CancelFunc, bool) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if !sameWindow(changed) {
+		return nil, false
+	}
+	return h.cancelPending.Swap(cancel), true
+}
+
+func (h *HealthPing) finishRound(changed <-chan struct{}, cancel *context.CancelFunc, tags []string) {
+	h.access.Lock()
+	defer h.access.Unlock()
+	if h.cancelPending.CompareAndSwap(cancel, nil) && sameWindow(changed) {
+		h.cleanupLocked(tags)
+	}
+}
+
+// Only periodic rounds register cancelPending. The initial and explicit
+// checks continue using the observer's lifetime context.
+func (h *HealthPing) beforeRound(ticker *time.Ticker, interval time.Duration) <-chan struct{} {
+	for {
+		deferred, changed := powerhint.State()
+		if !deferred {
+			return changed
+		}
+		ticker.Stop()
+		h.retainResults(true)
+		if !powerhint.Wait(h.ctx) {
+			return nil
+		}
+		// A probe can start just before the next tick. Allow time for
+		// the request and optional connectivity check, capped at one round.
+		grace := min(interval, h.Settings.Timeout)
+		if h.Settings.Connectivity != "" {
+			grace += min(interval-grace, h.Settings.Timeout)
+		}
+		ticker.Reset(interval + grace)
+	}
+}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/2dust/AndroidLibXrayLite/native/flowmeta"
 	corenet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/powerhint"
 )
 
 // AndroidXrayCLI_v1 is exclusively for a CLI process, never for a JNI caller.
@@ -70,6 +71,11 @@ func AndroidXrayCLI_v1(argc C.int, argv **C.char, stdoutFD, stderrFD C.int) C.in
 }
 
 // Called by the run command for a running service, never for -test.
-func startSystemDNS() func() {
-	return systemdns.StartService()
+func startRuntimeServices() func() {
+	stopHints := powerhint.Start()
+	stopDNS := systemdns.StartService()
+	return func() {
+		stopDNS()
+		stopHints()
+	}
 }

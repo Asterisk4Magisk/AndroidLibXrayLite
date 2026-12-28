@@ -65,6 +65,20 @@ Reload the configuration after installing or removing an application.
 TPROXY and TUN process lookups use the original destination saved before sniffing
 or FakeDNS rewrites. Private bridge flows retain their captured tuple and UID.
 
+## ROOT sleep support
+
+A supervised ROOT `run` service can receive power hints on the inherited Unix
+stream named by `ASTERISK_POWER_FD`. Each byte sets the current policy. Byte
+`1` defers periodic Observatory probes and cancels pending Burst samples. Byte
+`0` resumes scheduling without replaying missed rounds. The balancer retains
+valid Burst results through the first staggered round after resume. Late
+probes have a bounded grace period of at most one additional round. Each
+new measurement replaces its own retained result immediately.
+
+Initial checks, explicit checks, forwarding and transport keepalives continue.
+Missing or disconnected streams leave scheduling active. JNI and configuration
+tests do not start a power monitor.
+
 ## ROOT system DNS integration
 
 Xray's `localhost` DNS uses Go's default resolver. On Android that asks netd,
