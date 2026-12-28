@@ -26,8 +26,41 @@ def replace_once(source, old, new):
 
 
 def prepare_core_sources(repo, core, env):
+    hints = core / 'common/powerhint'
+    hints.mkdir(exist_ok=True)
+    for source in (repo / 'native/powerhint').glob('*.go'):
+        shutil.copyfile(source, hints / source.name)
     files = []
+    observer = 'app/observatory/observer.go'
+    ping = 'app/observatory/burst/healthping.go'
+    result = 'app/observatory/burst/healthping_result.go'
     for name, old, new in (
+        # Keep upstream sleeps and the whole initial pass, including serial probes.
+        (observer, '"github.com/xtls/xray-core/common/errors"',
+         '"github.com/xtls/xray-core/common/errors"\n\t"github.com/xtls/xray-core/common/powerhint"'),
+        (observer, 'for o.ctx.Err() == nil {',
+         'for first := true; o.ctx.Err() == nil; first = false {\n'
+         '\t\tif !first && !powerhint.Wait(o.ctx) { return }'),
+        (observer, 'for _, v := range outbounds {\n\t\t\t\tresult :=',
+         'for _, v := range outbounds {\n'
+         '\t\t\t\tif !first && !powerhint.Wait(o.ctx) { return }\n\t\t\t\tresult :='),
+        # Leave Burst selection, scheduling and cancellation to the upstream loop.
+        (ping, 'for {\n\t\t\tgo func() {',
+         'for {\n\t\t\tchanged := h.beforeRound(ticker, interval)\n'
+         '\t\t\tif changed == nil { return }\n\t\t\tgo func() {'),
+        (ping, 'old := h.cancelPending.Swap(&cancel)',
+         'old, ok := h.registerRound(changed, &cancel)\n\t\t\t\tif !ok { return }'),
+        (ping, 'h.cancelPending.CompareAndSwap(&cancel, nil)\n\t\t\t\th.Cleanup(tags)',
+         'h.finishRound(changed, &cancel, tags)'),
+        (ping, 'for tag := range h.Results {',
+         'h.cleanupLocked(tags)\n}\n\nfunc (h *HealthPing) cleanupLocked(tags []string) {\n\tfor tag := range h.Results {'),
+        (ping, 'case <-ticker.C:', 'case <-changed:\n\t\t\tcase <-ticker.C:\n'
+         '\t\t\t\tif h.retaining && sameWindow(changed) { h.retainResults(false); ticker.Reset(interval) }'),
+        # Update the snapshot under the existing results lock.
+        (ping, 'type HealthPing struct {', 'type HealthPing struct {\n\tretaining bool'),
+        (ping, 'r.Put(rtt)', 'r.Put(rtt)\n\tif h.retaining { r.snapshot = r.currentStatistics() }'),
+        (result, 'type HealthPingRTTS struct {', 'type HealthPingRTTS struct {\n\tsnapshot *HealthPingStats'),
+        (result, 'func (h *HealthPingRTTS) getStatistics()', 'func (h *HealthPingRTTS) currentStatistics()'),
         ('core/creators.go', 'inboundCreator(socks.NewServer)', 'inboundCreator(socks.NewFlowServer)'),
         ('app/proxyman/inbound/udp.go', '\tfor {\n\t\tbuffer := buf.New()', '''\tnewBuffer := buf.New
 	wireSize := int32(buf.Size)
@@ -84,7 +117,9 @@ def prepare_core_sources(repo, core, env):
         target = core / target
         shutil.copyfile(repo / 'native/flowmeta' / source, target)
         files.append(target)
-    run(['gofmt', '-w', *dict.fromkeys(files)], core, env)
+    burst = core / 'app/observatory/burst/asterisk_power.go'
+    shutil.copyfile(repo / 'native/powerhint/burst.go.txt', burst)
+    run(['gofmt', '-w', *dict.fromkeys(files), burst], core, env)
 
 
 def build_system_dns_helper(repo, work, env):
@@ -202,7 +237,7 @@ def build(args, work):
                 # starts it before loading configuration.
                 anchor = '\tprintVersion()\n\tserver, err := startXray()\n'
                 text = replace_once(text, anchor, '\tprintVersion()\n\tif !*test {\n'
-                                    '\t\tdefer startSystemDNS()()\n\t}\n\tserver, err := startXray()\n')
+                                    '\t\tdefer startRuntimeServices()()\n\t}\n\tserver, err := startXray()\n')
             (source / ('xray_' + filename)).write_text(text, encoding='utf-8')
         # The CLI's system DNS package lives in gomobile's module, keeping the
         # generated dex out of the checkout and the package out of the JNI API.
